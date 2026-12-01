@@ -533,18 +533,55 @@ async def verify_deposit(payload: dict, user: User = Depends(current_user), db: 
         "jsonrpc": "2.0", "id": 1, "method": "getTransaction",
         "params": [signature, {"encoding": "jsonParsed", "commitment": "finalized", "maxSupportedTransactionVersion": 0}]
     }
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.post(settings.rpc_url, json=payload_rpc)
-            response.raise_for_status()
-            result = response.json()
-    except Exception:
-        raise HTTPException(502, "Solana RPC is temporarily unavailable")
-    if result.get("error"):
-        raise HTTPException(502, "Solana RPC could not verify this transaction")
-    tx = result.get("result")
-    if not tx:
-        raise HTTPException(409, "Transaction is not finalized yet. Try again shortly.")
+    # Read-only mainnet fallback. Never log URLs, keys or transaction signatures.
+    endpoints = [("configured", settings.rpc_url)]
+    if settings.helius_api_key.strip():
+        endpoints.append(("helius", "https://mainnet.helius-rpc.com/?api-key=" + settings.helius_api_key.strip()))
+    endpoints.append(("solana-public", "https://api.mainnet-beta.solana.com"))
+    seen = set()
+    tx = None
+    valid_null = False
+    async with httpx.AsyncClient(timeout=8) as client:
+        for provider, url in endpoints:
+            if url in seen:
+                continue
+            seen.add(url)
+            for attempt in range(2):
+                try:
+                    response = await client.post(url, json=payload_rpc)
+                    response.raise_for_status()
+                    result = response.json()
+                    if not isinstance(result, dict) or result.get("error") or "result" not in result:
+                        print(f"Deposit RPC {provider}: invalid RPC response")
+                        break
+                    candidate = result["result"]
+                    if candidate is None:
+                        valid_null = True
+                        break
+                    if not isinstance(candidate, dict) or not isinstance(candidate.get("meta"), dict):
+                        print(f"Deposit RPC {provider}: incomplete transaction")
+                        break
+                    signatures = (candidate.get("transaction") or {}).get("signatures") or []
+                    if not signatures or signatures[0] != signature:
+                        print(f"Deposit RPC {provider}: signature mismatch")
+                        break
+                    tx = candidate
+                    break
+                except httpx.HTTPStatusError as exc:
+                    status = exc.response.status_code
+                    print(f"Deposit RPC {provider}: HTTP {status}")
+                    if status not in (429, 500, 502, 503, 504):
+                        break
+                except (httpx.RequestError, ValueError) as exc:
+                    print(f"Deposit RPC {provider}: {type(exc).__name__}")
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+            if tx is not None:
+                break
+    if tx is None:
+        if valid_null:
+            raise HTTPException(409, "Transaction not found at finalized commitment. Check the signature and retry.")
+        raise HTTPException(502, "Solana RPC providers are temporarily unavailable. Retry the same signature; do not send another deposit.")
     meta = tx.get("meta") or {}
     if meta.get("err") is not None:
         raise HTTPException(400, "Solana transaction failed")
